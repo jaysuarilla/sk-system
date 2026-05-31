@@ -1,0 +1,81 @@
+body {
+    font-family: Arial;
+    margin: 0;
+    background: #f4f6f9;
+}
+
+.header {
+    position: top;
+    top: 0;
+    left: 0;
+    width: 100%;
+    background: linear-gradient(to right, #0072ff, #00c6ff);
+    padding: 0px 0;
+    text-align: center;
+    color: white;
+    font-weight: bold;
+    z-index: 1000;
+}
+.container {
+    width: 350px;
+    margin: 100px auto 60px; 
+    background: white;
+    padding: 25px;
+    border-radius: 10px;
+    box-shadow: 0 0 15px rgba(0,0,0,0.2);
+    text-align: center;
+}
+
+input, select {
+    width: 100%;
+    padding: 10px;
+    margin: 10px 0;
+}
+
+button {
+    padding: 10px;
+    width: 100%;
+    background: #007bff;
+    border: none;
+    color: white;
+    cursor: pointer;
+    border-radius: 5px;
+}
+
+button:hover {
+    background: #0056b3;
+}
+
+a {
+    text-decoration: none;
+    color: #007bff;
+}
+
+#message, #regMessage {
+    margin-top: 10px;
+}
+
+/* Admin navigation */
+.admin-nav {
+    display: flex;
+    justify-content: flex-start;
+    background-color: #f8f9fa;
+    padding: 10px;
+    margin-bottom: 15px;
+}
+.admin-nav ul {
+    list-style-type: none;
+    padding: 0;
+    margin: 0;
+    display: flex;
+}
+.admin-nav li {
+    margin-right: 20px;
+}
+.admin-nav a {
+    text-decoration: none;
+    color: #007bff;
+}
+.admin-nav a:hover {
+    text-decoration: underline;
+}
