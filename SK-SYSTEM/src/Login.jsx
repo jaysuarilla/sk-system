@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { setAuthToken } from "./auth";
 
 function Login() {
   const [role, setRole] = useState("admin");
@@ -13,6 +14,7 @@ function Login() {
   // New Password Modal States
   const [showChangePasswordModal, setShowChangePasswordModal] = useState(false);
   const [changePasswordUserId, setChangePasswordUserId] = useState(null);
+  const [changePasswordToken, setChangePasswordToken] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showNewPassword, setShowNewPassword] = useState(false);
@@ -82,6 +84,7 @@ function Login() {
 
       if (result.mustChangePassword) {
         setChangePasswordUserId(result.userId);
+        setChangePasswordToken(result.changePasswordToken || "");
         setShowChangePasswordModal(true);
         setMessage("");
         return;
@@ -93,6 +96,7 @@ function Login() {
       }
 
       localStorage.setItem("currentUser", JSON.stringify(result.user));
+      setAuthToken(result.token || "");
       if (result.logId) {
         localStorage.setItem("currentLogId", String(result.logId));
       } else {
@@ -125,7 +129,7 @@ function Login() {
       const res = await fetch(`${apiBase}/change-initial-password`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userId: changePasswordUserId, newPassword }),
+        body: JSON.stringify({ userId: changePasswordUserId, newPassword, changePasswordToken }),
       });
       const data = await res.json();
       if (data.success) {

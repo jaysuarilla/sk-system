@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { authFetch, clearAuthSession, getAuthToken } from "./auth";
 
 function Dashboard() {
   const [user, setUser] = useState(null);
@@ -92,7 +93,7 @@ function Dashboard() {
     }
     setCreateAccountLoading(true);
     try {
-      const response = await fetch("/api/create-account", {
+      const response = await authFetch("/api/create-account", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(createAccountData),
@@ -115,12 +116,14 @@ function Dashboard() {
 
   useEffect(() => {
     const currentUser = JSON.parse(localStorage.getItem("currentUser"));
-
+    const token = getAuthToken();
 
     if (
       !currentUser ||
+      !token ||
       (currentUser.role !== "admin" && currentUser.role !== "member" && currentUser.role !== "resident")
     ) {
+      clearAuthSession();
       navigate("/");
     } else {
       setUser(currentUser);
@@ -140,7 +143,7 @@ function Dashboard() {
         }
       );
       setAccountFormData({
-        password: currentUser.password || "",
+        password: "",
         contactNumber: currentUser.contact_number || currentUser.contactNumber || "",
       });
       if (currentUser.role === "admin") {
@@ -161,7 +164,7 @@ function Dashboard() {
 
   const fetchOwnResidentUploads = async (userId) => {
     try {
-      const response = await fetch(`/api/resident-uploads/${userId}`);
+      const response = await authFetch(`/api/resident-uploads/${userId}`);
       const data = await response.json();
       if (data.success) {
         const grouped = {
@@ -190,7 +193,7 @@ function Dashboard() {
 
   const syncCurrentResidentUser = async (userId) => {
     try {
-      const response = await fetch(`/api/users/${userId}`);
+      const response = await authFetch(`/api/users/${userId}`);
       const data = await response.json();
       if (data.success && data.user) {
         const latest = data.user;
@@ -234,7 +237,7 @@ function Dashboard() {
     await Promise.all(
       expandedIds.map(async (residentId) => {
         try {
-          const response = await fetch(`/api/resident-uploads/${residentId}`);
+          const response = await authFetch(`/api/resident-uploads/${residentId}`);
           const data = await response.json();
           if (data.success) {
             setResidentUploads((prev) => ({
@@ -251,7 +254,7 @@ function Dashboard() {
 
   const fetchResidentStats = async () => {
     try {
-      const response = await fetch("/api/resident-stats");
+      const response = await authFetch("/api/resident-stats");
       const data = await response.json();
       if (data.success) {
         setResidentStats({
@@ -269,7 +272,7 @@ function Dashboard() {
 
   const fetchResidentList = async () => {
     try {
-      const response = await fetch("/api/resident-list");
+      const response = await authFetch("/api/resident-list");
       const data = await response.json();
       if (data.success) {
         setResidentList(data.residents || []);
@@ -281,7 +284,7 @@ function Dashboard() {
 
   const fetchSkLogs = async () => {
     try {
-      const response = await fetch("/api/sk-logs");
+      const response = await authFetch("/api/sk-logs");
       const data = await response.json();
       if (data.success) {
         setLogsList(data.logs || []);
@@ -293,7 +296,7 @@ function Dashboard() {
 
   const fetchActivityLogs = async () => {
     try {
-      const response = await fetch("/api/activity-logs");
+      const response = await authFetch("/api/activity-logs");
       const data = await response.json();
       if (data.success) {
         setActivityLogs(data.activities || []);
@@ -305,7 +308,7 @@ function Dashboard() {
 
   const fetchAllEditRequests = async () => {
     try {
-      const response = await fetch("/api/edit-requests");
+      const response = await authFetch("/api/edit-requests");
       const data = await response.json();
       if (data.success) {
         setEditRequestsList(data.requests || []);
@@ -317,7 +320,7 @@ function Dashboard() {
 
   const fetchNotifications = async () => {
     try {
-      const response = await fetch("/api/all-uploads");
+      const response = await authFetch("/api/all-uploads");
       const data = await response.json();
       if (data.success) {
         setNotifications(data.uploads || []);
@@ -329,7 +332,7 @@ function Dashboard() {
 
   const checkEditRequestStatus = async (userId) => {
     try {
-      const response = await fetch(`/api/edit-requests/status/${userId}`);
+      const response = await authFetch(`/api/edit-requests/status/${userId}`);
       const data = await response.json();
       if (data.success) {
         setEditRequestStatus(data.status);
@@ -346,7 +349,7 @@ function Dashboard() {
 
   const handleSubmitEditRequest = async () => {
     try {
-      const response = await fetch("/api/edit-requests", {
+      const response = await authFetch("/api/edit-requests", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -365,7 +368,7 @@ function Dashboard() {
   const fetchResidentAnnouncements = async (userId, silent = false) => {
     if (!silent) setLoadingResidentAnnouncements(true);
     try {
-      const response = await fetch(`/api/announcements/resident/${userId}`);
+      const response = await authFetch(`/api/announcements/resident/${userId}`);
       const data = await response.json();
       if (data.success) {
         setResidentAnnouncements(data.announcements || []);
@@ -391,7 +394,7 @@ function Dashboard() {
     setAnnouncementStatus(null);
 
     try {
-      const response = await fetch("/api/announcements", {
+      const response = await authFetch("/api/announcements", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -440,7 +443,7 @@ function Dashboard() {
   const fetchAnnouncements = async (silent = false) => {
     if (!silent) setLoadingAllAnnouncements(true);
     try {
-      const response = await fetch("/api/announcements");
+      const response = await authFetch("/api/announcements");
       const data = await response.json();
       if (data.success) {
         setAllAnnouncements(data.announcements || []);
@@ -455,7 +458,7 @@ function Dashboard() {
   const handleDeleteAnnouncement = async (id) => {
     if (!window.confirm("Are you sure you want to delete this announcement?")) return;
     try {
-      const response = await fetch(`/api/announcements/${id}`, {
+      const response = await authFetch(`/api/announcements/${id}`, {
         method: "DELETE"
       });
       const data = await response.json();
@@ -473,7 +476,7 @@ function Dashboard() {
 
   const handleApproveEditRequest = async (requestId) => {
     try {
-      const response = await fetch("/api/edit-requests/approve", {
+      const response = await authFetch("/api/edit-requests/approve", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -500,7 +503,7 @@ function Dashboard() {
       return;
     }
     try {
-      const response = await fetch(`/api/resident-status/${residentId}`, {
+      const response = await authFetch(`/api/resident-status/${residentId}`, {
         method: "PUT",
         headers: {
           "Content-Type": "application/json",
@@ -680,7 +683,7 @@ function Dashboard() {
       formData.append("isRenewal", residentPage === "renewal" ? "true" : "false");
 
       try {
-        const response = await fetch("/api/upload-credential", {
+        const response = await authFetch("/api/upload-credential", {
           method: "POST",
           body: formData,
         });
@@ -726,7 +729,7 @@ function Dashboard() {
     if (!isCurrentlyExpanded && activePage === "registered" && !reviewedResidentIds.includes(residentId)) {
       setReviewedResidentIds((prev) => [...prev, residentId]);
       try {
-        await fetch("/api/resident/review", {
+        await authFetch("/api/resident/review", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ residentId }),
@@ -739,7 +742,7 @@ function Dashboard() {
 
     if (!isCurrentlyExpanded) {
       try {
-        const response = await fetch(`/api/resident-uploads/${residentId}`);
+        const response = await authFetch(`/api/resident-uploads/${residentId}`);
         const data = await response.json();
         if (data.success) {
           setResidentUploads((prev) => ({
@@ -821,7 +824,7 @@ function Dashboard() {
     const logId = localStorage.getItem("currentLogId");
     if (logId) {
       try {
-        await fetch("/api/logout-log", {
+        await authFetch("/api/logout-log", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -831,27 +834,46 @@ function Dashboard() {
       } catch (error) {
         console.error("Error logging out session:", error);
       }
-      localStorage.removeItem("currentLogId");
     }
-    localStorage.removeItem("currentUser");
+    clearAuthSession();
     navigate("/");
   };
 
-  const handleAccountSave = () => {
-    const updatedUser = {
-      ...user,
-      password: accountFormData.password,
-      contact_number: accountFormData.contactNumber,
-    };
-    setUser(updatedUser);
-    localStorage.setItem("currentUser", JSON.stringify(updatedUser));
-    setShowAccountModal(false);
+  const handleAccountSave = async () => {
+    try {
+      const response = await authFetch("/api/account", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          password: accountFormData.password,
+          contactNumber: accountFormData.contactNumber,
+        }),
+      });
+      const data = await response.json();
+      if (!data.success) {
+        alert("Failed to update account: " + (data.message || "Unknown error"));
+        return;
+      }
+      const updatedUser = {
+        ...user,
+        contact_number: accountFormData.contactNumber,
+      };
+      setUser(updatedUser);
+      localStorage.setItem("currentUser", JSON.stringify(updatedUser));
+      setAccountFormData((prev) => ({ ...prev, password: "" }));
+      setShowAccountModal(false);
+    } catch (error) {
+      console.error("Error updating account settings:", error);
+      alert("Unable to connect to the server.");
+    }
   };
 
   useEffect(() => {
     const syncOpenHours = async () => {
       try {
-        const response = await fetch("/api/open-hours");
+        const response = await authFetch("/api/open-hours");
         const data = await response.json();
         if (data.success && data.isOpen) {
           setTimerSeconds(data.remainingSeconds);
@@ -897,7 +919,7 @@ function Dashboard() {
       setTimerRunning(false);
       setShowOpenHoursModal(false);
       try {
-        await fetch("/api/open-hours", {
+        await authFetch("/api/open-hours", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ hours: 0 }),
@@ -916,7 +938,7 @@ function Dashboard() {
     setShowOpenHoursModal(false);
 
     try {
-      await fetch("/api/open-hours", {
+      await authFetch("/api/open-hours", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ hours }),
@@ -929,7 +951,7 @@ function Dashboard() {
   useEffect(() => {
     const syncRenewalHours = async () => {
       try {
-        const response = await fetch("/api/renewal-hours");
+        const response = await authFetch("/api/renewal-hours");
         const data = await response.json();
         if (data.success && data.isOpen) {
           setRenewalTimerSeconds(data.remainingSeconds);
@@ -975,7 +997,7 @@ function Dashboard() {
       setRenewalTimerRunning(false);
       setShowRenewalHoursModal(false);
       try {
-        await fetch("/api/renewal-hours", {
+        await authFetch("/api/renewal-hours", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ hours: 0 }),
@@ -994,7 +1016,7 @@ function Dashboard() {
     setShowRenewalHoursModal(false);
 
     try {
-      await fetch("/api/renewal-hours", {
+      await authFetch("/api/renewal-hours", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ hours }),
@@ -1776,7 +1798,7 @@ function Dashboard() {
                       setShowDropdown(false);
                       if (window.confirm("Are you sure you want to clear the reviews? This will reset the Reviewed Number.")) {
                         try {
-                          await fetch("/api/resident/reset-reviewed", { method: "POST" });
+                          await authFetch("/api/resident/reset-reviewed", { method: "POST" });
                           setReviewedResidentIds([]);
                           fetchResidentStats();
                         } catch (err) {
@@ -1795,7 +1817,7 @@ function Dashboard() {
                       setShowDropdown(false);
                       if (window.confirm("Are you sure you want to clear active sessions? This will reset all active sessions (admins, members, and residents) in the SK Logs.")) {
                         try {
-                          const response = await fetch("/api/sk-logs/clear-active", { method: "POST" });
+                          const response = await authFetch("/api/sk-logs/clear-active", { method: "POST" });
                           const data = await response.json();
                           if (data.success) {
                             fetchSkLogs();
@@ -1818,9 +1840,9 @@ function Dashboard() {
                       setShowDropdown(false);
                       if (window.confirm("Are you sure you want to clear ALL SK logs? This will delete all log records permanently.")) {
                         try {
-                          let response = await fetch("/api/sk-logs/clear-all", { method: "POST" });
+                          let response = await authFetch("/api/sk-logs/clear-all", { method: "POST" });
                           if (!response.ok) {
-                            response = await fetch("/api/sk-logs/clear-active", {
+                            response = await authFetch("/api/sk-logs/clear-active", {
                               method: "POST",
                               headers: { "Content-Type": "application/json" },
                               body: JSON.stringify({ all: true }),
@@ -1887,8 +1909,9 @@ function Dashboard() {
 
               <div 
                 className="card open-hours-card"
-                style={{ cursor: "pointer", userSelect: "none" }}
+                style={{ cursor: user.role === "admin" ? "pointer" : "default", userSelect: "none" }}
                 onClick={() => {
+                  if (user.role !== "admin") return;
                   if (activePage === "renewal") {
                     setShowRenewalHoursModal(true);
                   } else {
@@ -2059,7 +2082,7 @@ function Dashboard() {
                               onClick={async () => {
                                 if (window.confirm("Are you sure you want to reject this request?")) {
                                   try {
-                                    const response = await fetch("/api/edit-requests/reject", {
+                                    const response = await authFetch("/api/edit-requests/reject", {
                                       method: "POST",
                                       headers: { "Content-Type": "application/json" },
                                       body: JSON.stringify({ requestId: reqItem.id }),
@@ -2278,7 +2301,7 @@ function Dashboard() {
                         onClick={async () => {
                           if (window.confirm("Are you sure you want to clear all activity logs? This cannot be undone.")) {
                             try {
-                              const response = await fetch("/api/activity-logs/clear", { method: "POST" });
+                              const response = await authFetch("/api/activity-logs/clear", { method: "POST" });
                               const data = await response.json();
                               if (data.success) {
                                 setActivityLogs([]);
@@ -2546,9 +2569,10 @@ function Dashboard() {
 
             <div className="modal-body">
               <div className="form-group">
-                <label>Password</label>
+                <label>New Password</label>
                 <input
                   type="password"
+                  placeholder="Leave blank to keep current password"
                   value={accountFormData.password}
                   onChange={(e) => setAccountFormData({ ...accountFormData, password: e.target.value })}
                 />

@@ -6,6 +6,7 @@ const cors = require("cors");
 const multer = require("multer");
 const fs = require("fs");
 const os = require("os");
+const crypto = require("crypto");
 const {
   sendWelcomeEmail,
   sendApprovalStatusEmail,
@@ -53,6 +54,245 @@ const storage = multer.diskStorage({
 });
 
 const upload = multer({ storage: storage });
+
+// PASSWORD HASHING (Node built-in scrypt) & SIGNED SESSION TOKENS (HS256 JWT)
+const SCRYPT_PREFIX = "scrypt$";
+let authSecret = process.env.AUTH_SECRET || crypto.randomBytes(32).toString("hex");
+
+function isHashedPassword(stored) {
+  return typeof stored === "string" && stored.startsWith(SCRYPT_PREFIX) && stored.split("$").length === 3;
+}
+
+function hashPassword(plainPassword) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(String(plainPassword), salt, 64).toString("hex");
+  return `${SCRYPT_PREFIX}${salt}$${derived}`;
+}
+
+function verifyPassword(plainPassword, storedPassword) {
+  if (!storedPassword || typeof plainPassword !== "string") return false;
+  if (isHashedPassword(storedPassword)) {
+    const [, salt, storedHex] = storedPassword.split("$");
+    try {
+      const derivedBuf = crypto.scryptSync(plainPassword, salt, 64);
+      const storedBuf = Buffer.from(storedHex, "hex");
+      if (derivedBuf.length !== storedBuf.length) return false;
+      return crypto.timingSafeEqual(derivedBuf, storedBuf);
+    } catch {
+      return false;
+    }
+  }
+  // Legacy plaintext fallback (upgraded to scrypt automatically)
+  const a = Buffer.from(plainPassword);
+  const b = Buffer.from(String(storedPassword));
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function sanitizeUser(userRow) {
+  if (!userRow) return null;
+  const { password, ...safeUser } = userRow;
+  return safeUser;
+}
+
+function base64UrlEncode(input) {
+  return Buffer.from(input)
+    .toString("base64")
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+}
+
+function base64UrlDecode(str) {
+  const padded = str.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (str.length % 4)) % 4);
+  return Buffer.from(padded, "base64").toString("utf8");
+}
+
+function signToken(payload, expiresInSeconds = 7 * 24 * 3600) {
+  const header = base64UrlEncode(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const nowSec = Math.floor(Date.now() / 1000);
+  const body = base64UrlEncode(
+    JSON.stringify({
+      ...payload,
+      iat: nowSec,
+      exp: nowSec + expiresInSeconds,
+    })
+  );
+  const signature = crypto
+    .createHmac("sha256", authSecret)
+    .update(`${header}.${body}`)
+    .digest("base64")
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+  return `${header}.${body}.${signature}`;
+}
+
+function verifyToken(token) {
+  if (!token || typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  const [header, body, sig] = parts;
+  const expectedSig = crypto
+    .createHmac("sha256", authSecret)
+    .update(`${header}.${body}`)
+    .digest("base64")
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  try {
+    const payload = JSON.parse(base64UrlDecode(body));
+    if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function extractBearerToken(req) {
+  const authHeader = req.headers.authorization || "";
+  if (authHeader.startsWith("Bearer ")) {
+    return authHeader.slice(7).trim();
+  }
+  return null;
+}
+
+function requireAuth(req, res, next) {
+  const token = extractBearerToken(req);
+  const payload = verifyToken(token);
+  if (!payload || payload.purpose === "initial_password_change") {
+    return res.status(401).json({ success: false, message: "Authentication required. Please log in again." });
+  }
+  req.auth = payload;
+  next();
+}
+
+function requireRole(...allowedRoles) {
+  return (req, res, next) => {
+    requireAuth(req, res, () => {
+      if (!allowedRoles.includes(req.auth.role)) {
+        return res.status(403).json({ success: false, message: "Access denied for your role." });
+      }
+      next();
+    });
+  };
+}
+
+function requireAdminOrApprovedMemberEdit(req, res, next) {
+  requireRole("admin", "member")(req, res, () => {
+    if (req.auth.role === "admin") {
+      return next();
+    }
+    const sql = "SELECT status FROM edit_requests WHERE user_id = ? ORDER BY created_at DESC LIMIT 1";
+    db.query(sql, [req.auth.id], (err, results) => {
+      if (err) {
+        console.error("DB ERROR verifying member edit permission:", err);
+        return res.status(500).json({ success: false, message: "Database error" });
+      }
+      if (!results || results.length === 0 || results[0].status !== "approved") {
+        return res.status(403).json({
+          success: false,
+          message: "Edit permission required. Please request approval from an Admin.",
+        });
+      }
+      next();
+    });
+  });
+}
+
+function saveSystemSetting(key, value) {
+  const sql = `
+    INSERT INTO system_settings (setting_key, setting_value)
+    VALUES (?, ?)
+    ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)
+  `;
+  db.query(sql, [key, String(value)], (err) => {
+    if (err) {
+      console.error(`DB ERROR saving setting ${key}:`, err);
+    }
+  });
+}
+
+function migrateLegacyPasswords() {
+  db.query("SELECT id, password FROM users", (err, rows) => {
+    if (err || !rows) return;
+    let migrated = 0;
+    rows.forEach((row) => {
+      if (row.password && !isHashedPassword(row.password)) {
+        const hashed = hashPassword(row.password);
+        db.query("UPDATE users SET password = ? WHERE id = ?", [hashed, row.id], (upErr) => {
+          if (upErr) {
+            console.error(`Error hashing legacy password for user ${row.id}:`, upErr);
+          }
+        });
+        migrated++;
+      }
+    });
+    if (migrated > 0) {
+      console.log(`Migrated ${migrated} legacy plaintext password(s) to scrypt hashes.`);
+    }
+  });
+}
+
+// PERSISTENT OPEN HOURS & RENEWAL HOURS STATE
+let openHoursEndTime = 0;
+let renewalHoursEndTime = 0;
+
+function loadSystemSettings() {
+  const createSettingsTableSQL = `
+    CREATE TABLE IF NOT EXISTS system_settings (
+      setting_key VARCHAR(100) PRIMARY KEY,
+      setting_value VARCHAR(255) NOT NULL,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    )
+  `;
+  db.query(createSettingsTableSQL, (err) => {
+    if (err) {
+      console.error("Error creating system_settings table:", err);
+      return;
+    }
+
+    db.query("SELECT setting_key, setting_value FROM system_settings", (selErr, rows) => {
+      if (selErr) {
+        console.error("Error loading system_settings:", selErr);
+        return;
+      }
+
+      const map = {};
+      (rows || []).forEach((r) => {
+        map[r.setting_key] = r.setting_value;
+      });
+
+      if (map.open_hours_end_time) {
+        const parsedOpen = Number(map.open_hours_end_time);
+        if (!Number.isNaN(parsedOpen)) openHoursEndTime = parsedOpen;
+      }
+      if (map.renewal_hours_end_time) {
+        const parsedRenewal = Number(map.renewal_hours_end_time);
+        if (!Number.isNaN(parsedRenewal)) renewalHoursEndTime = parsedRenewal;
+      }
+
+      if (!process.env.AUTH_SECRET) {
+        if (map.auth_secret) {
+          authSecret = map.auth_secret;
+        } else {
+          saveSystemSetting("auth_secret", authSecret);
+        }
+      }
+
+      console.log("System settings loaded (persistent timers & auth secret ready)");
+    });
+  });
+}
 
 // Handle invalid JSON in requests
 app.use((err, req, res, next) => {
@@ -380,6 +620,9 @@ function initializeDatabaseSchema() {
                               console.log("Activity_logs table ready");
                             }
                           });
+
+                          loadSystemSettings();
+                          migrateLegacyPasswords();
                         }
                       });
                     }
@@ -415,17 +658,15 @@ bootstrapConn.connect((bootErr) => {
   });
 });
 
-// OPEN HOURS IN-MEMORY STATE & ENDPOINTS
-let openHoursEndTime = 0;
-let renewalHoursEndTime = 0;
-
-app.post("/open-hours", (req, res) => {
+// PERSISTENT OPEN HOURS & RENEWAL HOURS ENDPOINTS
+app.post("/open-hours", requireRole("admin"), (req, res) => {
   const { hours } = req.body;
   if (hours && Number(hours) > 0) {
     openHoursEndTime = Date.now() + Number(hours) * 3600 * 1000;
   } else {
     openHoursEndTime = 0;
   }
+  saveSystemSetting("open_hours_end_time", openHoursEndTime);
   const remaining = Math.max(0, Math.floor((openHoursEndTime - Date.now()) / 1000));
   res.json({ success: true, isOpen: remaining > 0, remainingSeconds: remaining, endTime: openHoursEndTime });
 });
@@ -435,13 +676,14 @@ app.get("/open-hours", (req, res) => {
   res.json({ success: true, isOpen: remaining > 0, remainingSeconds: remaining, endTime: openHoursEndTime });
 });
 
-app.post("/renewal-hours", (req, res) => {
+app.post("/renewal-hours", requireRole("admin"), (req, res) => {
   const { hours } = req.body;
   if (hours && Number(hours) > 0) {
     renewalHoursEndTime = Date.now() + Number(hours) * 3600 * 1000;
   } else {
     renewalHoursEndTime = 0;
   }
+  saveSystemSetting("renewal_hours_end_time", renewalHoursEndTime);
   const remaining = Math.max(0, Math.floor((renewalHoursEndTime - Date.now()) / 1000));
   res.json({ success: true, isOpen: remaining > 0, remainingSeconds: remaining, endTime: renewalHoursEndTime });
 });
@@ -477,7 +719,6 @@ app.post("/register", (req, res) => {
 
   console.log("REGISTER REQUEST RECEIVED:", {
     username,
-    password,
     role,
     email,
     address,
@@ -507,8 +748,8 @@ app.post("/register", (req, res) => {
     return res.status(400).json({ success: false, message: "Missing required fields" });
   }
 
-  if (role === "member") {
-    return res.status(400).json({ success: false, message: "Registering as a member is not allowed" });
+  if (role !== "resident") {
+    return res.status(400).json({ success: false, message: "Only resident registration is allowed" });
   }
   if (role === "resident") {
     const parts = birthdate.split("-");
@@ -551,11 +792,13 @@ app.post("/register", (req, res) => {
     fullname
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
+  const hashedPassword = hashPassword(password);
+
   db.query(
     sql,
     [
       username,
-      password,
+      hashedPassword,
       role,
       email,
       address || null,
@@ -602,8 +845,12 @@ app.post("/login", (req, res) => {
     });
   }
 
-  const sql = "SELECT * FROM users WHERE username=? AND password=? AND role=?";
-  db.query(sql, [username, password, role], (err, result) => {
+  if (!username || !password || !role) {
+    return res.status(400).json({ success: false, message: "Username, password, and role are required." });
+  }
+
+  const sql = "SELECT * FROM users WHERE username=? AND role=?";
+  db.query(sql, [username, role], (err, result) => {
     if (err) {
       console.error("DB ERROR:", err);
       return res.status(500).json({ success: false, message: err.message });
@@ -611,25 +858,47 @@ app.post("/login", (req, res) => {
 
     if (result.length > 0) {
       const user = result[0];
+      if (!verifyPassword(password, user.password)) {
+        return res.json({ success: false, message: "Invalid credentials" });
+      }
+
+      // Upgrade legacy plaintext password to scrypt hash transparently
+      if (!isHashedPassword(user.password)) {
+        const upgradedHash = hashPassword(password);
+        db.query("UPDATE users SET password = ? WHERE id = ?", [upgradedHash, user.id], () => {});
+      }
 
       if (user.must_change_password) {
+        const changePasswordToken = signToken(
+          { id: user.id, username: user.username, role: user.role, purpose: "initial_password_change" },
+          15 * 60
+        );
         return res.json({
           success: false,
           mustChangePassword: true,
           userId: user.id,
           username: user.username,
+          changePasswordToken,
           message: "First-time login detected. Please create a new password before logging in."
         });
       }
+
+      const safeUser = sanitizeUser(user);
+      const token = signToken({
+        id: user.id,
+        username: user.username,
+        fullname: user.fullname || user.username,
+        role: user.role,
+      });
 
       const recordLogin = () => {
         const logSql = "INSERT INTO sk_logs (user_id, username, role, time_in) VALUES (?, ?, ?, CURRENT_TIMESTAMP)";
         db.query(logSql, [user.id, user.username, user.role], (logErr, logResult) => {
           if (logErr) {
             console.error("DB ERROR creating sk log entry:", logErr);
-            return res.json({ success: true, user: user, logId: null });
+            return res.json({ success: true, user: safeUser, token, logId: null });
           }
-          res.json({ success: true, user: user, logId: logResult.insertId });
+          res.json({ success: true, user: safeUser, token, logId: logResult.insertId });
         });
       };
 
@@ -652,14 +921,21 @@ app.post("/login", (req, res) => {
 
 // CHANGE INITIAL PASSWORD (FOR FIRST-TIME LOGIN)
 app.post("/change-initial-password", (req, res) => {
-  const { userId, newPassword } = req.body;
+  const { userId, newPassword, changePasswordToken } = req.body;
 
-  if (!userId || !newPassword) {
-    return res.status(400).json({ success: false, message: "User ID and new password are required." });
+  if (!newPassword || (!changePasswordToken && !userId)) {
+    return res.status(400).json({ success: false, message: "Valid verification token and new password are required." });
   }
 
-  const sql = "UPDATE users SET password = ?, must_change_password = 0 WHERE id = ?";
-  db.query(sql, [newPassword, userId], (err, result) => {
+  const verified = verifyToken(changePasswordToken);
+  if (!verified || verified.purpose !== "initial_password_change") {
+    return res.status(401).json({ success: false, message: "Session expired. Please log in again to change your password." });
+  }
+
+  const targetUserId = verified.id;
+  const hashed = hashPassword(newPassword);
+  const sql = "UPDATE users SET password = ?, must_change_password = 0 WHERE id = ? AND must_change_password = 1";
+  db.query(sql, [hashed, targetUserId], (err, result) => {
     if (err) {
       console.error("DB ERROR updating initial password:", err);
       return res.status(500).json({ success: false, message: "Database error: " + err.message });
@@ -668,9 +944,42 @@ app.post("/change-initial-password", (req, res) => {
   });
 });
 
+// UPDATE OWN ACCOUNT SETTINGS (PASSWORD / CONTACT NUMBER)
+app.put("/account", requireAuth, (req, res) => {
+  const { password, contactNumber } = req.body;
+  const updates = [];
+  const params = [];
+
+  if (password && String(password).trim() !== "") {
+    updates.push("password = ?");
+    params.push(hashPassword(password));
+  }
+  if (contactNumber !== undefined && String(contactNumber).trim() !== "") {
+    updates.push("contact_number = ?");
+    params.push(String(contactNumber).trim());
+  }
+
+  if (updates.length === 0) {
+    return res.json({ success: true, message: "No changes to update." });
+  }
+
+  params.push(req.auth.id);
+  const sql = `UPDATE users SET ${updates.join(", ")} WHERE id = ?`;
+  db.query(sql, params, (err) => {
+    if (err) {
+      console.error("DB ERROR updating account settings:", err);
+      return res.status(500).json({ success: false, message: "Database error: " + err.message });
+    }
+    res.json({ success: true, message: "Account updated successfully." });
+  });
+});
+
 // FETCH SINGLE USER LIVE PROFILE & STATUS
-app.get("/users/:id", (req, res) => {
+app.get("/users/:id", requireAuth, (req, res) => {
   const { id } = req.params;
+  if (req.auth.role === "resident" && Number(id) !== Number(req.auth.id)) {
+    return res.status(403).json({ success: false, message: "Access denied." });
+  }
   const sql = `
     SELECT
       id,
@@ -706,7 +1015,7 @@ app.get("/users/:id", (req, res) => {
   });
 });
 
-app.get("/resident-stats", (req, res) => {
+app.get("/resident-stats", requireRole("admin", "member"), (req, res) => {
   const sql = `
     SELECT
       COALESCE(SUM(approved = 0), 0) AS registered,
@@ -736,7 +1045,7 @@ app.get("/resident-stats", (req, res) => {
   });
 });
 
-app.post("/resident/review", (req, res) => {
+app.post("/resident/review", requireRole("admin", "member"), (req, res) => {
   const { residentId } = req.body;
   const sql = "UPDATE users SET reviewed = TRUE WHERE id = ? AND role = 'resident'";
   db.query(sql, [residentId], (err, result) => {
@@ -748,7 +1057,7 @@ app.post("/resident/review", (req, res) => {
   });
 });
 
-app.post("/resident/reset-reviewed", (req, res) => {
+app.post("/resident/reset-reviewed", requireRole("admin"), (req, res) => {
   const sql = "UPDATE users SET reviewed = FALSE WHERE role = 'resident'";
   db.query(sql, (err, result) => {
     if (err) {
@@ -759,7 +1068,7 @@ app.post("/resident/reset-reviewed", (req, res) => {
   });
 });
 
-app.get("/resident-list", (req, res) => {
+app.get("/resident-list", requireRole("admin", "member"), (req, res) => {
   const sql = `
     SELECT
       u.id,
@@ -791,9 +1100,11 @@ app.get("/resident-list", (req, res) => {
 });
 
 // UPDATE RESIDENT STATUS
-app.put("/resident-status/:id", (req, res) => {
+app.put("/resident-status/:id", requireAdminOrApprovedMemberEdit, (req, res) => {
   const { id } = req.params;
-  const { approved, performedBy, performedByRole, sourcePage } = req.body;
+  const { approved, sourcePage } = req.body;
+  const performedBy = req.auth.fullname || req.auth.username || "Staff";
+  const performedByRole = req.auth.role;
 
   if (approved === undefined) {
     return res.status(400).json({ success: false, message: "Missing approved status" });
@@ -862,10 +1173,13 @@ app.put("/resident-status/:id", (req, res) => {
   });
 });
 // UPLOAD RESIDENT CREDENTIAL
-app.post("/upload-credential", upload.single("file"), (req, res) => {
+app.post("/upload-credential", requireAuth, upload.single("file"), (req, res) => {
   const { userId, type, isRenewal } = req.body;
   if (!req.file || !userId || !type) {
     return res.status(400).json({ success: false, message: "Missing required fields" });
+  }
+  if (req.auth.role === "resident" && Number(userId) !== Number(req.auth.id)) {
+    return res.status(403).json({ success: false, message: "Cannot upload files for another user." });
   }
 
   const sql = "INSERT INTO uploads (user_id, type, filename, original_name) VALUES (?, ?, ?, ?)";
@@ -916,8 +1230,11 @@ app.post("/upload-credential", upload.single("file"), (req, res) => {
 });
 
 // FETCH RESIDENT CREDENTIALS
-app.get("/resident-uploads/:userId", (req, res) => {
+app.get("/resident-uploads/:userId", requireAuth, (req, res) => {
   const { userId } = req.params;
+  if (req.auth.role === "resident" && Number(userId) !== Number(req.auth.id)) {
+    return res.status(403).json({ success: false, message: "Access denied." });
+  }
   const sql = "SELECT * FROM uploads WHERE user_id = ? ORDER BY uploaded_at DESC";
   db.query(sql, [userId], (err, result) => {
     if (err) {
@@ -930,7 +1247,7 @@ app.get("/resident-uploads/:userId", (req, res) => {
 
 // FETCH ALL CREDENTIALS FOR NOTIFICATIONS
 // FETCH ALL CREDENTIALS & EDIT REQUESTS FOR NOTIFICATIONS
-app.get("/all-uploads", (req, res) => {
+app.get("/all-uploads", requireRole("admin", "member"), (req, res) => {
   const sql = `
     SELECT id, user_id, notification_type, category, filename, details, uploaded_at, username
     FROM (
@@ -956,8 +1273,9 @@ app.get("/all-uploads", (req, res) => {
 });
 
 // SUBMIT AN EDIT REQUEST FOR MEMBER
-app.post("/edit-requests", (req, res) => {
-  const { userId, username } = req.body;
+app.post("/edit-requests", requireRole("member"), (req, res) => {
+  const userId = req.auth.id;
+  const username = req.auth.username;
   const checkSql = "SELECT * FROM edit_requests WHERE user_id = ? AND (status = 'pending' OR status = 'approved')";
   db.query(checkSql, [userId], (err, results) => {
     if (err) {
@@ -980,8 +1298,11 @@ app.post("/edit-requests", (req, res) => {
 });
 
 // CHECK STATUS OF EDIT REQUEST FOR A MEMBER
-app.get("/edit-requests/status/:userId", (req, res) => {
+app.get("/edit-requests/status/:userId", requireRole("admin", "member"), (req, res) => {
   const { userId } = req.params;
+  if (req.auth.role === "member" && Number(userId) !== Number(req.auth.id)) {
+    return res.status(403).json({ success: false, message: "Access denied." });
+  }
   const sql = "SELECT * FROM edit_requests WHERE user_id = ? ORDER BY created_at DESC LIMIT 1";
   db.query(sql, [userId], (err, results) => {
     if (err) {
@@ -996,7 +1317,7 @@ app.get("/edit-requests/status/:userId", (req, res) => {
 });
 
 // FETCH ALL EDIT REQUESTS FOR ADMIN
-app.get("/edit-requests", (req, res) => {
+app.get("/edit-requests", requireRole("admin"), (req, res) => {
   const sql = "SELECT * FROM edit_requests ORDER BY created_at DESC";
   db.query(sql, (err, results) => {
     if (err) {
@@ -1008,7 +1329,7 @@ app.get("/edit-requests", (req, res) => {
 });
 
 // REJECT AN EDIT REQUEST
-app.post("/edit-requests/reject", (req, res) => {
+app.post("/edit-requests/reject", requireRole("admin"), (req, res) => {
   const { requestId } = req.body;
   const sql = "UPDATE edit_requests SET status = 'rejected' WHERE id = ?";
   db.query(sql, [requestId], (err, result) => {
@@ -1021,7 +1342,7 @@ app.post("/edit-requests/reject", (req, res) => {
 });
 
 // APPROVE AN EDIT REQUEST (ADMIN AGREES)
-app.post("/edit-requests/approve", (req, res) => {
+app.post("/edit-requests/approve", requireRole("admin"), (req, res) => {
   const { requestId } = req.body;
   const sql = "UPDATE edit_requests SET status = 'approved' WHERE id = ?";
   db.query(sql, [requestId], (err, result) => {
@@ -1034,7 +1355,7 @@ app.post("/edit-requests/approve", (req, res) => {
 });
 
 // RECORD LOGOUT TIMESTAMP
-app.post("/logout-log", (req, res) => {
+app.post("/logout-log", requireAuth, (req, res) => {
   const { logId } = req.body;
   if (!logId) return res.json({ success: true });
 
@@ -1072,7 +1393,7 @@ app.post("/logout-log", (req, res) => {
 });
 
 // CLEAR ACTIVE SESSIONS / ALL LOGS (FOR ADMIN)
-app.post("/sk-logs/clear-active", (req, res) => {
+app.post("/sk-logs/clear-active", requireRole("admin"), (req, res) => {
   if (req.body?.all || req.query?.all === "true") {
     const sql = "DELETE FROM sk_logs";
     db.query(sql, (err, result) => {
@@ -1096,7 +1417,7 @@ app.post("/sk-logs/clear-active", (req, res) => {
 });
 
 // CLEAR ALL SK LOGS (FOR ADMIN)
-app.post("/sk-logs/clear-all", (req, res) => {
+app.post("/sk-logs/clear-all", requireRole("admin"), (req, res) => {
   const sql = "DELETE FROM sk_logs";
   db.query(sql, (err, result) => {
     if (err) {
@@ -1108,7 +1429,7 @@ app.post("/sk-logs/clear-all", (req, res) => {
 });
 
 // CREATE MEMBER ACCOUNT (FOR ADMIN)
-app.post("/create-account", (req, res) => {
+app.post("/create-account", requireRole("admin"), (req, res) => {
   const { fullname, username, password } = req.body;
 
   if (!fullname || !username || !password) {
@@ -1127,6 +1448,7 @@ app.post("/create-account", (req, res) => {
     }
 
     const email = `${username}@member.local`;
+    const hashedPassword = hashPassword(password);
     const sql = `INSERT INTO users (
       username,
       password,
@@ -1141,7 +1463,7 @@ app.post("/create-account", (req, res) => {
       must_change_password
     ) VALUES (?, ?, 'member', ?, ?, 0, '2000-01-01', 'N/A', 'N/A', 1, 1)`;
 
-    db.query(sql, [username, password, email, fullname], (err, result) => {
+    db.query(sql, [username, hashedPassword, email, fullname], (err, result) => {
       if (err) {
         console.error("DB ERROR creating member account:", err);
         if (err.code === "ER_DUP_ENTRY") {
@@ -1157,7 +1479,7 @@ app.post("/create-account", (req, res) => {
 });
 
 // FETCH SK LOGS
-app.get("/sk-logs", (req, res) => {
+app.get("/sk-logs", requireRole("admin", "member"), (req, res) => {
   const sql = `
     SELECT
       l.id,
@@ -1182,7 +1504,7 @@ app.get("/sk-logs", (req, res) => {
 });
 
 // FETCH ACTIVITY LOGS (ACCEPTED, REJECTED, ON HOLD, RENEWED)
-app.get("/activity-logs", (req, res) => {
+app.get("/activity-logs", requireRole("admin", "member"), (req, res) => {
   const sql = `
     SELECT
       a.id,
@@ -1208,7 +1530,7 @@ app.get("/activity-logs", (req, res) => {
 });
 
 // CLEAR ACTIVITY LOGS (FOR ADMIN)
-app.post("/activity-logs/clear", (req, res) => {
+app.post("/activity-logs/clear", requireRole("admin"), (req, res) => {
   const sql = "DELETE FROM activity_logs";
   db.query(sql, (err) => {
     if (err) {
@@ -1220,7 +1542,7 @@ app.post("/activity-logs/clear", (req, res) => {
 });
 
 // POST ANNOUNCEMENT API
-app.post("/announcements", (req, res) => {
+app.post("/announcements", requireRole("admin"), (req, res) => {
   const { title, message, targetAudience, sendEmail, sendDisbursement } = req.body;
 
   if (!title || !message || !targetAudience) {
@@ -1271,8 +1593,11 @@ app.post("/announcements", (req, res) => {
 });
 
 // GET RESIDENT ANNOUNCEMENTS API
-app.get("/announcements/resident/:userId", (req, res) => {
+app.get("/announcements/resident/:userId", requireAuth, (req, res) => {
   const { userId } = req.params;
+  if (req.auth.role === "resident" && Number(userId) !== Number(req.auth.id)) {
+    return res.status(403).json({ success: false, message: "Access denied." });
+  }
 
   const userSql = "SELECT approved FROM users WHERE id = ? AND role = 'resident'";
   db.query(userSql, [userId], (userErr, userResult) => {
@@ -1306,7 +1631,7 @@ app.get("/announcements/resident/:userId", (req, res) => {
 });
 
 // GET ALL ANNOUNCEMENTS API (FOR ADMIN)
-app.get("/announcements", (req, res) => {
+app.get("/announcements", requireRole("admin"), (req, res) => {
   const sql = "SELECT * FROM announcements ORDER BY created_at DESC";
   db.query(sql, (err, results) => {
     if (err) {
@@ -1318,7 +1643,7 @@ app.get("/announcements", (req, res) => {
 });
 
 // DELETE ANNOUNCEMENT API (FOR ADMIN)
-app.delete("/announcements/:id", (req, res) => {
+app.delete("/announcements/:id", requireRole("admin"), (req, res) => {
   const { id } = req.params;
   const sql = "DELETE FROM announcements WHERE id = ?";
   db.query(sql, [id], (err, result) => {
