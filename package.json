@@ -59,7 +59,7 @@
     "whatwg-encoding": "^2.0.0"
   },
   "scripts": {
-    "build": "npm --prefix SK-SYSTEM install && npm --prefix SK-SYSTEM run build && npm --prefix SK-SYSTEM/server/server install",
+    "build": "npm --prefix SK-SYSTEM install --include=dev && npm --prefix SK-SYSTEM run build && npm --prefix SK-SYSTEM/server/server install",
     "start": "node index.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
