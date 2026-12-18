@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+SK-SYSTEM/node_modules/
+SK-SYSTEM/server/server/node_modules/
+
+# Environment secrets (never commit real passwords/SMTP keys)
+.env
+**/.env
+!.env.example
+!**/.env.example
+
+# Build outputs & logs
+SK-SYSTEM/dist/
+*.log
+npm-debug.log*
+~$*
+
+# Local uploads (user-uploaded files)
+uploads/
+SK-SYSTEM/uploads/
+SK-SYSTEM/server/server/uploads/
