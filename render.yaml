@@ -3,6 +3,7 @@ services:
     name: sk-management-system
     runtime: node
     plan: free
+    healthCheckPath: /health
     buildCommand: npm install && npm run build
     startCommand: npm start
     envVars:
@@ -11,7 +12,7 @@ services:
       - key: DB_HOST
         sync: false
       - key: DB_PORT
-        value: "3306"
+        value: "4000"
       - key: DB_USER
         sync: false
       - key: DB_PASSWORD
@@ -20,6 +21,10 @@ services:
         value: sk_system
       - key: DB_SSL
         value: "true"
+      - key: ADMIN_USERNAME
+        value: Jay
+      - key: ADMIN_PASSWORD
+        sync: false
       - key: SMTP_HOST
         value: smtp.gmail.com
       - key: SMTP_PORT

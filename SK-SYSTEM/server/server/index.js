@@ -37,23 +37,36 @@ const cwdUploadsDir = path.resolve(process.cwd(), 'uploads');
   }
 });
 
-// Serve uploads static routes from all possible locations
+// Serve uploads: check MySQL (persistent on cloud hosts like Render) first, then fallback to local disk
+app.get('/uploads/:filename', (req, res, next) => {
+  const { filename } = req.params;
+  if (!filename || filename.includes("..") || filename.includes("/") || filename.includes("\\")) {
+    return res.status(400).send("Invalid filename");
+  }
+  const sql = "SELECT file_data, mime_type, original_name FROM uploads WHERE filename = ? LIMIT 1";
+  db.query(sql, [filename], (err, rows) => {
+    if (!err && rows && rows.length > 0 && rows[0].file_data) {
+      const row = rows[0];
+      res.setHeader("Content-Type", row.mime_type || "application/octet-stream");
+      const safeName = String(row.original_name || filename).replace(/["\r\n]/g, "");
+      res.setHeader("Content-Disposition", `inline; filename="${safeName}"`);
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      return res.send(row.file_data);
+    }
+    return next();
+  });
+});
+
+// Serve legacy local uploads static routes as fallback
 app.use('/uploads', express.static(primaryUploadsDir));
 app.use('/uploads', express.static(serverUploadsDir));
 app.use('/uploads', express.static(cwdUploadsDir));
 
-// Configure multer for file uploads
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, primaryUploadsDir);
-  },
-  filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-    cb(null, uniqueSuffix + path.extname(file.originalname));
-  }
+// Configure multer memory storage so uploaded files are saved directly into MySQL (survives Render restarts)
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 },
 });
-
-const upload = multer({ storage: storage });
 
 // PASSWORD HASHING (Node built-in scrypt) & SIGNED SESSION TOKENS (HS256 JWT)
 const SCRYPT_PREFIX = "scrypt$";
@@ -310,25 +323,27 @@ function resolveDbConfig() {
     try {
       const parsed = new URL(connectionUrl);
       const sslParam = parsed.searchParams.get("ssl-mode") || parsed.searchParams.get("ssl");
+      const needsSsl =
+        process.env.DB_SSL === "true" ||
+        parsed.hostname.includes("tidbcloud.com") ||
+        (sslParam && sslParam.toLowerCase() !== "disabled" && sslParam.toLowerCase() !== "false");
       return {
         host: parsed.hostname,
         port: Number(parsed.port || 3306),
         user: decodeURIComponent(parsed.username),
         password: decodeURIComponent(parsed.password),
         database: parsed.pathname.replace(/^\//, "") || "sk_system",
-        ssl:
-          process.env.DB_SSL === "true" ||
-          (sslParam && sslParam.toLowerCase() !== "disabled" && sslParam.toLowerCase() !== "false")
-            ? { rejectUnauthorized: false }
-            : undefined,
+        ssl: needsSsl ? { minVersion: "TLSv1.2", rejectUnauthorized: false } : undefined,
       };
     } catch (e) {
       console.error("Invalid MYSQL_URL / DATABASE_URL format, falling back to individual DB_* env vars:", e.message);
     }
   }
 
+  const host = process.env.DB_HOST || process.env.MYSQLHOST || "localhost";
+  const needsSsl = process.env.DB_SSL === "true" || host.includes("tidbcloud.com");
   return {
-    host: process.env.DB_HOST || process.env.MYSQLHOST || "localhost",
+    host,
     port: Number(process.env.DB_PORT || process.env.MYSQLPORT || 3306),
     user: process.env.DB_USER || process.env.MYSQLUSER || "root",
     password:
@@ -338,7 +353,7 @@ function resolveDbConfig() {
         ? process.env.MYSQLPASSWORD
         : "Ynew_123",
     database: process.env.DB_NAME || process.env.MYSQLDATABASE || "sk_system",
-    ssl: process.env.DB_SSL === "true" ? { rejectUnauthorized: false } : undefined,
+    ssl: needsSsl ? { minVersion: "TLSv1.2", rejectUnauthorized: false } : undefined,
   };
 }
 
@@ -432,7 +447,7 @@ function initializeDatabaseSchema() {
         ADD COLUMN must_change_password BOOLEAN NOT NULL DEFAULT FALSE
       `;
 
-      // Create uploads table
+      // Create uploads table (includes LONGBLOB file_data for persistent cloud hosting on Render)
       const createUploadsTableSQL = `
         CREATE TABLE IF NOT EXISTS uploads (
           id INT AUTO_INCREMENT PRIMARY KEY,
@@ -440,6 +455,8 @@ function initializeDatabaseSchema() {
           type VARCHAR(100) NOT NULL,
           filename VARCHAR(255) NOT NULL,
           original_name VARCHAR(255) NOT NULL,
+          mime_type VARCHAR(150) DEFAULT NULL,
+          file_data LONGBLOB DEFAULT NULL,
           uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         )
@@ -505,6 +522,7 @@ function initializeDatabaseSchema() {
                                 } else {
                                   console.log("Users table ready");
                                 }
+                                initDependentTables();
                               });
                             });
                           });
@@ -515,14 +533,23 @@ function initializeDatabaseSchema() {
                 });
               });
 
-              // Create uploads table after users
-              db.query(createUploadsTableSQL, (err) => {
-                if (err) {
-                  console.error("Error creating uploads table:", err);
-                } else {
-                  console.log("Uploads table ready");
-                  
-                  // Create edit_requests table
+              function initDependentTables() {
+                // Create uploads table after users migrations finish
+                db.query(createUploadsTableSQL, (err) => {
+                  if (err) {
+                    console.error("Error creating uploads table:", err);
+                  } else {
+                    db.query("ALTER TABLE uploads ADD COLUMN mime_type VARCHAR(150) DEFAULT NULL", (mErr) => {
+                      if (mErr && mErr.code !== "ER_DUP_FIELDNAME") {
+                        console.error("Error adding uploads.mime_type:", mErr);
+                      }
+                      db.query("ALTER TABLE uploads ADD COLUMN file_data LONGBLOB DEFAULT NULL", (fErr) => {
+                        if (fErr && fErr.code !== "ER_DUP_FIELDNAME") {
+                          console.error("Error adding uploads.file_data:", fErr);
+                        }
+                        console.log("Uploads table ready");
+
+                        // Create edit_requests table
                   const createEditRequestsTableSQL = `
                     CREATE TABLE IF NOT EXISTS edit_requests (
                       id INT AUTO_INCREMENT PRIMARY KEY,
@@ -623,17 +650,53 @@ function initializeDatabaseSchema() {
 
                           loadSystemSettings();
                           migrateLegacyPasswords();
+                          seedDefaultAdminIfNeeded();
                         }
                       });
                     }
                   });
-                }
-              });
+                      });
+                    });
+                  }
+                });
+              }
             });
           });
         }
       });
 }
+
+function seedDefaultAdminIfNeeded() {
+  db.query("SELECT COUNT(*) AS count FROM users WHERE role = 'admin'", (err, rows) => {
+    if (err || !rows) return;
+    if (Number(rows[0].count || 0) > 0) return;
+
+    const adminUsername = process.env.ADMIN_USERNAME || "Jay";
+    const explicitPassword = process.env.ADMIN_PASSWORD;
+    const initialPassword = explicitPassword || "admin123";
+    const adminEmail = process.env.ADMIN_EMAIL || `${adminUsername.toLowerCase()}@sksystem.local`;
+    const mustChange = explicitPassword ? 0 : 1;
+
+    const sql = `
+      INSERT INTO users (
+        username, password, role, email, fullname, age, birthdate,
+        contact_number, backup_contact_number, approved, must_change_password
+      ) VALUES (?, ?, 'admin', ?, 'SK Administrator', 21, '2000-01-01', 'N/A', 'N/A', 1, ?)
+    `;
+    db.query(sql, [adminUsername, hashPassword(initialPassword), adminEmail, mustChange], (insErr) => {
+      if (insErr) {
+        console.error("Error seeding default admin account:", insErr);
+      } else {
+        console.log(`Seeded initial Admin account: username="${adminUsername}" (must_change_password=${mustChange})`);
+      }
+    });
+  });
+}
+
+// HEALTH CHECK (used by Render)
+app.get("/health", (req, res) => {
+  res.json({ success: true, status: "ok" });
+});
 
 // Ensure database exists (mainly for local MySQL; managed cloud databases already exist)
 const bootstrapConn = mysql.createConnection({
@@ -1182,8 +1245,12 @@ app.post("/upload-credential", requireAuth, upload.single("file"), (req, res) =>
     return res.status(403).json({ success: false, message: "Cannot upload files for another user." });
   }
 
-  const sql = "INSERT INTO uploads (user_id, type, filename, original_name) VALUES (?, ?, ?, ?)";
-  db.query(sql, [userId, type, req.file.filename, req.file.originalname], (err, result) => {
+  const uniqueFilename = `${Date.now()}-${Math.round(Math.random() * 1e9)}${path.extname(req.file.originalname)}`;
+  const sql = "INSERT INTO uploads (user_id, type, filename, original_name, mime_type, file_data) VALUES (?, ?, ?, ?, ?, ?)";
+  db.query(
+    sql,
+    [userId, type, uniqueFilename, req.file.originalname, req.file.mimetype || "application/octet-stream", req.file.buffer],
+    (err, result) => {
     if (err) {
       console.error("DB ERROR saving upload:", err);
       return res.status(500).json({ success: false, message: err.message });
@@ -1222,7 +1289,7 @@ app.post("/upload-credential", requireAuth, upload.single("file"), (req, res) =>
         id: result.insertId,
         user_id: userId,
         type,
-        filename: req.file.filename,
+        filename: uniqueFilename,
         original_name: req.file.originalname
       }
     });
@@ -1235,7 +1302,7 @@ app.get("/resident-uploads/:userId", requireAuth, (req, res) => {
   if (req.auth.role === "resident" && Number(userId) !== Number(req.auth.id)) {
     return res.status(403).json({ success: false, message: "Access denied." });
   }
-  const sql = "SELECT * FROM uploads WHERE user_id = ? ORDER BY uploaded_at DESC";
+  const sql = "SELECT id, user_id, type, filename, original_name, mime_type, uploaded_at FROM uploads WHERE user_id = ? ORDER BY uploaded_at DESC";
   db.query(sql, [userId], (err, result) => {
     if (err) {
       console.error("DB ERROR fetching uploads:", err);
